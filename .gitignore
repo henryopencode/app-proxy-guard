@@ -1,0 +1,8 @@
+# Build outputs and QA artifacts
+build/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Exported macOS app bundles (keep preview screenshots)
+outputs/*.app/

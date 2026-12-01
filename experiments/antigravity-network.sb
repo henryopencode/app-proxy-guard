@@ -1,0 +1,5 @@
+(version 1)
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote ip "198.19.248.100:17894"))
+(allow network-outbound (remote unix-socket))
