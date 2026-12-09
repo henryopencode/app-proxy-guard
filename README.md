@@ -43,3 +43,51 @@ xcrun swiftc -target arm64-apple-macos14.0 -parse-as-library -O AntigravityLaunc
 ```sh
 /Library/Frameworks/Python.framework/Versions/3.11/bin/python3 install.py --restore
 ```
+
+---
+
+## Windows 支持
+
+本项目现已提供原生 Windows 10/11 实现（`windows/`），使用系统自带的 `.NET Framework 4.x`（`csc.exe` + WPF）直接编译，**无需安装 Python、Node.js 或 .NET SDK**，也无需管理员权限或额外安装虚拟网卡驱动。
+
+### Windows 实现机制
+
+- **独立节点隔离**：`TunnelGuard.exe` 启动独立的 `verge-mihomo.exe`（或 `mihomo.exe`）子进程，自动侦测当前活跃的物理网卡（如 `WLAN 2` / 以太网）并通过 `interface-name` 直连专用节点，即使系统同时开启 Clash Verge / Clash Party 的全局 TUN（含 `strict-route`）与系统代理也能完全绕开、互不干扰；物理网卡切换时自动热切换。
+- **Fail-Closed 守护中继**：在 `127.0.0.1:17924` 提供本地中继，定期通过 Cloudflare trace 探测专用出口；地区不符、线路异常或连续 2 次探测失败时立即强断全部活跃连接并弹出告警。默认 `pinIP: false`（同地区动态换 IP 自动放行），在 `%LOCALAPPDATA%\AntigravityTunnel\monitor.json` 设为 `true` 时切换为单 IP 锁定确认模式。
+- **右侧边缘悬浮监控与托盘**：`RouteMonitor.exe` 完整还原 macOS 版的右侧边缘盾牌悬停面板（支持多显示器、Per-Monitor DPI 缩放、深浅色主题跟随系统、开机自启切换、实时连接数审计、一键「启动」/「保护重启」/「确认新 IP」与 IP 复制）。
+- **受保护启动入口**：`AntigravityLauncher.exe` 接管桌面、开始菜单、任务栏的 `Antigravity` 快捷方式及 `antigravity://` 协议，未走保护入口启动的实例会被监控自动标为「未受保护」并支持一键保护重启。
+
+### Windows 构建与安装
+
+在项目目录使用 PowerShell 运行：
+
+```powershell
+# 一键编译并安装（自动识别 Antigravity、Clash Verge/Party 及专用节点）
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1
+
+# 如需指定节点或国家代码（默认匹配「马来高倍家宽01 3x流量」与 MY）
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Node "🇲🇾 马来高倍家宽01 3x流量" -Country MY
+
+# 仅编译（输出到 build\windows\）
+powershell -ExecutionPolicy Bypass -File .\windows\build.ps1
+```
+
+### Windows 更新、节点同步与恢复
+
+```powershell
+# 分别更新监控、启动器或守护服务
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -UpdateMonitor
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -UpdateLauncher
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -UpdateGuard
+
+# 订阅更新后重新从 Clash 配置同步专用节点信息
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -SyncNode
+
+# 查看当前运行状态
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Status
+
+# 恢复原始快捷方式与协议并停止守护
+powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Restore
+```
+
+Windows 日志保存在 `%LOCALAPPDATA%\AntigravityTunnel\logs\`（同样不记录出口 IP 地址），也可在系统托盘右键菜单点击「打开日志目录」查看。

@@ -4,5 +4,6 @@ __pycache__/
 *.pyc
 .DS_Store
 
-# Exported macOS app bundles (keep preview screenshots)
+# Exported app bundles / binaries (keep preview screenshots)
 outputs/*.app/
+outputs/windows/
