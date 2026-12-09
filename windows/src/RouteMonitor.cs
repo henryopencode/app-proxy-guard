@@ -30,6 +30,7 @@ namespace AppProxyGuard
         public string SupportDirectory { get; set; }
         public string CallbackScheme { get; set; }
         public string ExpectedRegion { get; set; }
+        public bool IsHyperV { get; set; }
 
         public string AppDirectory
         {
@@ -48,6 +49,23 @@ namespace AppProxyGuard
             // Default primary profile (Antigravity)
             TunnelSettings primarySettings = TunnelSettings.Load(root);
             profiles.Add(FromSettings(root, primarySettings));
+
+            // Hyper-V VM protection card when enabled
+            if (primarySettings != null && primarySettings.VmRelayEnabled)
+            {
+                ProtectedAppProfile hv = new ProtectedAppProfile();
+                hv.Id = AppConstants.HyperVAppId;
+                string vmLabel = primarySettings.EffectiveVmName;
+                hv.Name = string.Equals(vmLabel, "Hyper-V", StringComparison.OrdinalIgnoreCase)
+                    ? "Hyper-V"
+                    : ("Hyper-V · " + vmLabel);
+                hv.SupportDirectory = root;
+                hv.ExpectedRegion = !string.IsNullOrWhiteSpace(primarySettings.ExpectedRegionName)
+                    ? primarySettings.ExpectedRegionName
+                    : "马来西亚";
+                hv.IsHyperV = true;
+                profiles.Add(hv);
+            }
 
             // Optional multi-app registry: %LOCALAPPDATA%\AntigravityTunnel\apps.json
             string appsPath = Path.Combine(root, "apps.json");
@@ -300,6 +318,10 @@ namespace AppProxyGuard
             {
                 if (Traffic.Running && (!Traffic.ProtectedLaunch || Traffic.OutsideCount > 0))
                 {
+                    if (Profile.IsHyperV)
+                    {
+                        return MonitorCondition.Warning("虚拟机未接入隔离交换机", Id + ":unprotected_launch");
+                    }
                     return Traffic.ProtectedLaunch
                         ? MonitorCondition.Warning("发现专用代理外的连接", Id + ":outside")
                         : MonitorCondition.Warning("未受保护的启动", Id + ":unprotected_launch");
@@ -319,7 +341,7 @@ namespace AppProxyGuard
         {
             get
             {
-                if (Traffic.Running && !Traffic.ProtectedLaunch) return "未受保护";
+                if (Traffic.Running && !Traffic.ProtectedLaunch) return Profile.IsHyperV ? "未隔离" : "未受保护";
                 if (Traffic.Running && Traffic.OutsideCount > 0) return "异常连接";
                 return Protection.ShortTitle;
             }
@@ -686,6 +708,10 @@ namespace AppProxyGuard
             SystemRoute system, List<ProcessRecord> processes, List<TcpConnEntry> tcpConnections)
         {
             AppTraffic result = new AppTraffic();
+            if (profile.IsHyperV)
+            {
+                return SampleHyperVTraffic(settings, processes, tcpConnections);
+            }
             List<ProcessRecord> roots = ProcessInspector.FindRootAppProcesses(processes, profile.ExecutablePath);
             if (roots.Count == 0) return result;
 
@@ -741,6 +767,58 @@ namespace AppProxyGuard
 
             result.TunCount = viaLocalPorts.Count;
             result.OutsideCount = outsideConns.Count;
+            return result;
+        }
+
+        private static AppTraffic SampleHyperVTraffic(TunnelSettings settings,
+            List<ProcessRecord> processes, List<TcpConnEntry> tcpConnections)
+        {
+            AppTraffic result = new AppTraffic();
+            bool vmRunning = processes.Any(p => string.Equals(p.Name, "vmwp.exe", StringComparison.OrdinalIgnoreCase));
+            if (!vmRunning) return result;
+
+            result.Running = true;
+            if (settings == null || !settings.VmRelayEnabled)
+            {
+                result.ProtectedLaunch = false;
+                return result;
+            }
+
+            string vmHost = settings.EffectiveVmRelayHost;
+            int vmPort = settings.EffectiveVmRelayPort;
+            bool switchReady = WindowsNetwork.HasLocalIpv4Address(vmHost);
+
+            IPAddress bindIp;
+            int activeConns = 0;
+            if (switchReady && IPAddress.TryParse(vmHost, out bindIp))
+            {
+                foreach (TcpConnEntry conn in tcpConnections)
+                {
+                    if (conn.State != WindowsTcpTable.MIB_TCP_STATE_ESTAB) continue;
+                    if (conn.LocalPort == vmPort && bindIp.Equals(conn.LocalAddress))
+                    {
+                        activeConns++;
+                    }
+                }
+            }
+
+            result.TunCount = activeConns;
+            if (!switchReady)
+            {
+                result.ProtectedLaunch = false;
+                return result;
+            }
+
+            bool hasIsolatedNeighbor = activeConns > 0
+                || WindowsNetwork.HasActiveDynamicArpNeighbor(settings.EffectiveVmSwitchName);
+            if (hasIsolatedNeighbor)
+            {
+                result.ProtectedLaunch = true;
+                return result;
+            }
+
+            bool hasDefaultSwitchNeighbor = WindowsNetwork.HasActiveDynamicArpNeighbor("Default Switch");
+            result.ProtectedLaunch = !hasDefaultSwitchNeighbor;
             return result;
         }
     }
@@ -1056,6 +1134,24 @@ namespace AppProxyGuard
                 NotifyStateChanged();
                 WarnIfNeeded();
                 if (OnLaunchFailure != null) OnLaunchFailure();
+                return;
+            }
+
+            if (app.Profile.IsHyperV)
+            {
+                try
+                {
+                    ProcessStartInfo hvPsi = new ProcessStartInfo();
+                    hvPsi.FileName = "mmc.exe";
+                    hvPsi.Arguments = "virtmgmt.msc";
+                    hvPsi.UseShellExecute = true;
+                    Process.Start(hvPsi);
+                }
+                catch
+                {
+                    app.Message = "无法打开 Hyper-V 管理器。";
+                    NotifyStateChanged();
+                }
                 return;
             }
 
@@ -2188,6 +2284,7 @@ namespace AppProxyGuard
         [STAThread]
         private static int Main(string[] args)
         {
+            CurlHelper.SanitizeProcessEnvironment();
             DpiHelper.EnablePerMonitorDpi();
 
             string first = (args != null && args.Length > 0) ? args[0] : null;

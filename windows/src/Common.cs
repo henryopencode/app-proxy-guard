@@ -26,6 +26,10 @@ namespace AppProxyGuard
         public const string DefaultCountry = "MY";
         public const int DefaultUpstreamPort = 17925;
         public const int DefaultRelayPort = 17924;
+        public const string DefaultVmRelayHost = "172.29.99.1";
+        public const int DefaultVmRelayPort = 17926;
+        public const string DefaultVmSwitchName = "ProxyGuard Switch";
+        public const string HyperVAppId = "microsoft.hyperv";
         public const double HealthTtlSeconds = 25.0;
         public const string StartupRegistryValueName = "AppProxyGuard";
         public const string GuardMutexName = "Local\\AppProxyGuard.TunnelGuard";
@@ -91,6 +95,36 @@ namespace AppProxyGuard
         public string appPath { get; set; }
         public string callbackScheme { get; set; }
         public string clashConfigPath { get; set; }
+        public bool? vmRelayEnabled { get; set; }
+        public string vmRelayHost { get; set; }
+        public int vmRelayPort { get; set; }
+        public string vmSwitchName { get; set; }
+        public string vmName { get; set; }
+
+        public bool VmRelayEnabled
+        {
+            get { return vmRelayEnabled.HasValue && vmRelayEnabled.Value; }
+        }
+
+        public string EffectiveVmRelayHost
+        {
+            get { return string.IsNullOrWhiteSpace(vmRelayHost) ? AppConstants.DefaultVmRelayHost : vmRelayHost.Trim(); }
+        }
+
+        public int EffectiveVmRelayPort
+        {
+            get { return vmRelayPort > 0 ? vmRelayPort : AppConstants.DefaultVmRelayPort; }
+        }
+
+        public string EffectiveVmSwitchName
+        {
+            get { return string.IsNullOrWhiteSpace(vmSwitchName) ? AppConstants.DefaultVmSwitchName : vmSwitchName.Trim(); }
+        }
+
+        public string EffectiveVmName
+        {
+            get { return string.IsNullOrWhiteSpace(vmName) ? "Hyper-V" : vmName.Trim(); }
+        }
 
         public bool PinsIP
         {
@@ -162,6 +196,11 @@ namespace AppProxyGuard
             s.appPath = JsonHelper.GetString(dict, "appPath");
             s.callbackScheme = JsonHelper.GetString(dict, "callbackScheme");
             s.clashConfigPath = JsonHelper.GetString(dict, "clashConfigPath");
+            s.vmRelayEnabled = JsonHelper.GetNullableBool(dict, "vmRelayEnabled");
+            s.vmRelayHost = JsonHelper.GetString(dict, "vmRelayHost");
+            s.vmRelayPort = JsonHelper.GetInt(dict, "vmRelayPort", AppConstants.DefaultVmRelayPort);
+            s.vmSwitchName = JsonHelper.GetString(dict, "vmSwitchName");
+            s.vmName = JsonHelper.GetString(dict, "vmName");
             return s;
         }
     }
@@ -528,6 +567,20 @@ namespace AppProxyGuard
         [DllImport("iphlpapi.dll", SetLastError = true)]
         private static extern int GetBestInterface(uint dwDestAddr, out uint pdwBestIfIndex);
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MIB_IPNETROW
+        {
+            public uint dwIndex;
+            public uint dwPhysAddrLen;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 8)]
+            public byte[] bPhysAddr;
+            public uint dwAddr;
+            public uint dwType;
+        }
+
+        [DllImport("iphlpapi.dll", SetLastError = true)]
+        private static extern int GetIpNetTable(IntPtr pIpNetTable, ref int pdwSize, bool bOrder);
+
         private static readonly string[] TunKeywords = new[]
         {
             "meta", "wintun", "mihomo", "clash", "utun", "sing-box", "wireguard", "tun", "tap-windows", "openvpn", "nekoray", "flclash", "v2ray"
@@ -720,6 +773,95 @@ namespace AppProxyGuard
             }
 
             return candidates.OrderBy(c => c.Metric).FirstOrDefault();
+        }
+
+        public static bool HasLocalIpv4Address(string ipv4)
+        {
+            IPAddress target;
+            if (string.IsNullOrWhiteSpace(ipv4) || !IPAddress.TryParse(ipv4.Trim(), out target)) return false;
+            if (IPAddress.IsLoopback(target)) return true;
+            try
+            {
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    if (props == null) continue;
+                    foreach (UnicastIPAddressInformation uni in props.UnicastAddresses)
+                    {
+                        if (uni.Address.AddressFamily == AddressFamily.InterNetwork && uni.Address.Equals(target))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return false;
+        }
+
+        public static bool IsSameSlash24(IPAddress a, IPAddress b)
+        {
+            if (a == null || b == null) return false;
+            if (a.AddressFamily != AddressFamily.InterNetwork || b.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] ba = a.GetAddressBytes();
+            byte[] bb = b.GetAddressBytes();
+            return ba[0] == bb[0] && ba[1] == bb[1] && ba[2] == bb[2];
+        }
+
+        public static bool HasActiveDynamicArpNeighbor(string adapterNameMatch)
+        {
+            if (string.IsNullOrWhiteSpace(adapterNameMatch)) return false;
+            try
+            {
+                HashSet<int> matchingIfs = new HashSet<int>();
+                foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.Name != null && nic.Name.IndexOf(adapterNameMatch, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        IPv4InterfaceProperties v4 = nic.GetIPProperties().GetIPv4Properties();
+                        if (v4 != null) matchingIfs.Add(v4.Index);
+                    }
+                }
+                if (matchingIfs.Count == 0) return false;
+
+                int size = 0;
+                GetIpNetTable(IntPtr.Zero, ref size, false);
+                if (size <= 0) return false;
+                IntPtr buffer = Marshal.AllocHGlobal(size);
+                try
+                {
+                    if (GetIpNetTable(buffer, ref size, false) != NO_ERROR) return false;
+                    int count = Marshal.ReadInt32(buffer);
+                    int rowSize = Marshal.SizeOf(typeof(MIB_IPNETROW));
+                    IntPtr ptr = new IntPtr(buffer.ToInt64() + 4);
+                    for (int i = 0; i < count; i++)
+                    {
+                        MIB_IPNETROW row = (MIB_IPNETROW)Marshal.PtrToStructure(ptr, typeof(MIB_IPNETROW));
+                        // dwType == 3 => MIB_IPNET_TYPE_DYNAMIC (real learned VM MAC)
+                        if (row.dwType == 3 && matchingIfs.Contains((int)row.dwIndex))
+                        {
+                            byte[] addr = new IPAddress(row.dwAddr).GetAddressBytes();
+                            if (addr[0] < 224 && addr[3] != 255 && !(addr[0] == 169 && addr[1] == 254))
+                            {
+                                return true;
+                            }
+                        }
+                        ptr = new IntPtr(ptr.ToInt64() + rowSize);
+                    }
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(buffer);
+                }
+            }
+            catch
+            {
+            }
+            return false;
         }
     }
 
@@ -1295,17 +1437,104 @@ namespace AppProxyGuard
             return string.Join(" ", args.Select(QuoteArg).ToArray());
         }
 
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr GetEnvironmentStringsW();
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool FreeEnvironmentStringsW(IntPtr lpszEnvironmentBlock);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetEnvironmentVariableW(string lpName, string lpValue);
+
+        /// <summary>
+        /// Deduplicates case-colliding Win32 environment keys (e.g. HTTPS_PROXY + https_proxy)
+        /// and strips ambient proxy variables at the native Win32 level so .NET 4.x
+        /// ProcessStartInfo.EnvironmentVariables never throws ArgumentException.
+        /// </summary>
+        public static void SanitizeProcessEnvironment()
+        {
+            IntPtr block = GetEnvironmentStringsW();
+            if (block == IntPtr.Zero) return;
+            try
+            {
+                List<KeyValuePair<string, string>> entries = new List<KeyValuePair<string, string>>();
+                IntPtr ptr = block;
+                while (true)
+                {
+                    string entry = Marshal.PtrToStringUni(ptr);
+                    if (string.IsNullOrEmpty(entry)) break;
+                    ptr = new IntPtr(ptr.ToInt64() + (entry.Length + 1) * 2);
+                    int eq = entry.IndexOf('=');
+                    if (eq <= 0) continue; // skip Win32 drive pseudo-vars like "=C:=C:\..."
+                    string name = entry.Substring(0, eq);
+                    string val = entry.Substring(eq + 1);
+                    entries.Add(new KeyValuePair<string, string>(name, val));
+                }
+
+                Dictionary<string, List<KeyValuePair<string, string>>> grouped =
+                    new Dictionary<string, List<KeyValuePair<string, string>>>(StringComparer.OrdinalIgnoreCase);
+                foreach (KeyValuePair<string, string> kv in entries)
+                {
+                    List<KeyValuePair<string, string>> list;
+                    if (!grouped.TryGetValue(kv.Key, out list))
+                    {
+                        list = new List<KeyValuePair<string, string>>();
+                        grouped[kv.Key] = list;
+                    }
+                    list.Add(kv);
+                }
+
+                foreach (KeyValuePair<string, List<KeyValuePair<string, string>>> grp in grouped)
+                {
+                    string keyLower = grp.Key;
+                    bool strip = keyLower.EndsWith("_proxy", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(keyLower, "OPENAI_API_KEY", StringComparison.OrdinalIgnoreCase);
+
+                    if (strip)
+                    {
+                        foreach (KeyValuePair<string, string> item in grp.Value)
+                        {
+                            SetEnvironmentVariableW(item.Key, null);
+                        }
+                    }
+                    else if (grp.Value.Count > 1)
+                    {
+                        KeyValuePair<string, string> keep = grp.Value[0];
+                        foreach (KeyValuePair<string, string> item in grp.Value)
+                        {
+                            SetEnvironmentVariableW(item.Key, null);
+                        }
+                        SetEnvironmentVariableW(keep.Key, keep.Value);
+                    }
+                }
+            }
+            catch
+            {
+            }
+            finally
+            {
+                FreeEnvironmentStringsW(block);
+            }
+        }
+
         public static void ClearProxyEnv(ProcessStartInfo psi)
         {
-            string[] keys = new string[psi.EnvironmentVariables.Count];
-            psi.EnvironmentVariables.Keys.CopyTo(keys, 0);
-            foreach (string key in keys)
+            SanitizeProcessEnvironment();
+            try
             {
-                if (key.EndsWith("_proxy", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(key, "OPENAI_API_KEY", StringComparison.OrdinalIgnoreCase))
+                string[] keys = new string[psi.EnvironmentVariables.Count];
+                psi.EnvironmentVariables.Keys.CopyTo(keys, 0);
+                foreach (string key in keys)
                 {
-                    psi.EnvironmentVariables.Remove(key);
+                    if (key.EndsWith("_proxy", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(key, "OPENAI_API_KEY", StringComparison.OrdinalIgnoreCase))
+                    {
+                        psi.EnvironmentVariables.Remove(key);
+                    }
                 }
+            }
+            catch
+            {
             }
         }
     }

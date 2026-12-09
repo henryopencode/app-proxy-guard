@@ -346,6 +346,30 @@ namespace AppProxyGuard
             return vb;
         }
 
+        public static UIElement VmMonitor(MediaBrush stroke, double size)
+        {
+            Viewbox vb = new Viewbox();
+            vb.Width = size;
+            vb.Height = size;
+            vb.Stretch = Stretch.Uniform;
+
+            Canvas c = new Canvas();
+            c.Width = 24;
+            c.Height = 24;
+
+            System.Windows.Shapes.Path screen = new System.Windows.Shapes.Path();
+            screen.Data = Geometry.Parse("M4.2,5.0 L19.8,5.0 C20.7,5.0 21.5,5.8 21.5,6.7 L21.5,15.3 C21.5,16.2 20.7,17.0 19.8,17.0 L4.2,17.0 C3.3,17.0 2.5,16.2 2.5,15.3 L2.5,6.7 C2.5,5.8 3.3,5.0 4.2,5.0 Z M8.5,20.2 L15.5,20.2 M12.0,17.0 L12.0,20.2");
+            screen.Stroke = stroke;
+            screen.StrokeThickness = 1.9;
+            screen.StrokeStartLineCap = PenLineCap.Round;
+            screen.StrokeEndLineCap = PenLineCap.Round;
+            screen.StrokeLineJoin = PenLineJoin.Round;
+            c.Children.Add(screen);
+
+            vb.Child = c;
+            return vb;
+        }
+
         public static UIElement Play(MediaBrush fill, double size)
         {
             Viewbox vb = new Viewbox();
@@ -1083,7 +1107,7 @@ namespace AppProxyGuard
                 Margin = new Thickness(0, 0, 8, 0),
                 ClipToBounds = true
             };
-            ImageSource appImg = AppIconCache.GetIcon(app.Profile.ExecutablePath);
+            ImageSource appImg = app.Profile.IsHyperV ? null : AppIconCache.GetIcon(app.Profile.ExecutablePath);
             if (appImg != null)
             {
                 System.Windows.Controls.Image img = new System.Windows.Controls.Image
@@ -1095,6 +1119,11 @@ namespace AppProxyGuard
                 };
                 RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
                 iconBox.Child = img;
+            }
+            else if (app.Profile.IsHyperV)
+            {
+                iconBox.Background = ThemePalette.Brush(accent, dark ? 0.16 : 0.11);
+                iconBox.Child = VectorIcons.VmMonitor(accentBrush, 14);
             }
             else
             {
@@ -1168,15 +1197,20 @@ namespace AppProxyGuard
             }
             else if (traffic.Running && !traffic.ProtectedLaunch)
             {
-                MediaBrush fg = dark ? ThemePalette.Brush(230, 15, 18, 22) : ThemePalette.Brush(255, 255, 255, 255);
-                actionBtn = CreateAccentPillButton("保护重启", VectorIcons.Refresh(fg, 10.5), accent, dark, app.CanOpen,
-                    "安全退出当前未受保护进程，并通过专用代理重启 " + app.Profile.Name,
-                    delegate { _model.RestartProtected(appId); });
+                if (!app.Profile.IsHyperV)
+                {
+                    MediaBrush fg = dark ? ThemePalette.Brush(230, 15, 18, 22) : ThemePalette.Brush(255, 255, 255, 255);
+                    actionBtn = CreateAccentPillButton("保护重启", VectorIcons.Refresh(fg, 10.5), accent, dark, app.CanOpen,
+                        "安全退出当前未受保护进程，并通过专用代理重启 " + app.Profile.Name,
+                        delegate { _model.RestartProtected(appId); });
+                }
             }
             else if (!traffic.Running)
             {
-                actionBtn = CreateSubtlePillButton("启动", VectorIcons.Play(primaryText, 8.5), dark, primaryText, app.CanOpen,
-                    "通过专用代理启动 " + app.Profile.Name,
+                string btnText = app.Profile.IsHyperV ? "管理器" : "启动";
+                string btnTip = app.Profile.IsHyperV ? "打开 Hyper-V 管理器" : ("通过专用代理启动 " + app.Profile.Name);
+                actionBtn = CreateSubtlePillButton(btnText, VectorIcons.Play(primaryText, 8.5), dark, primaryText, app.Profile.IsHyperV || app.CanOpen,
+                    btnTip,
                     delegate { _model.Launch(appId, null); });
             }
 
@@ -1224,7 +1258,7 @@ namespace AppProxyGuard
 
             string label;
             if (!t.Running) label = "未运行";
-            else if (!t.ProtectedLaunch) label = "未走专用代理";
+            else if (!t.ProtectedLaunch) label = app.Profile.IsHyperV ? "未接隔离交换机" : "未走专用代理";
             else if (t.OutsideCount > 0) label = t.OutsideCount.ToString(CultureInfo.InvariantCulture) + " 条外部连接";
             else if (t.TunCount > 0) label = t.TunCount.ToString(CultureInfo.InvariantCulture) + " 条专用连接";
             else label = "暂无活动连接";

@@ -331,10 +331,22 @@ function Stop-Guard {
     }
     for ($i = 0; $i -lt 30; $i++) {
         $procs = Get-Process -Name "TunnelGuard" -ErrorAction SilentlyContinue
-        if (-not $procs) { return }
+        if (-not $procs) { break }
         Start-Sleep -Milliseconds 100
     }
     Get-Process -Name "TunnelGuard" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Wait for relay ports to finish releasing Listen sockets before restarting
+    $cfg = Read-JsonFile $MonitorJson
+    $portsToCheck = @()
+    $portsToCheck += if ($cfg -and $cfg.relayPort) { [int]$cfg.relayPort } else { 17924 }
+    if ($cfg -and $cfg.vmRelayEnabled) {
+        $portsToCheck += if ($cfg.vmRelayPort) { [int]$cfg.vmRelayPort } else { 17926 }
+    }
+    for ($i = 0; $i -lt 25; $i++) {
+        $busy = Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $portsToCheck -contains $_.LocalPort }
+        if (-not $busy) { break }
+        Start-Sleep -Milliseconds 150
+    }
     Start-Sleep -Milliseconds 200
 }
 
@@ -458,6 +470,11 @@ function Do-UpdateGuard {
         appPath         = if (-not [string]::IsNullOrWhiteSpace($AppPath)) { Find-AntigravityExe $AppPath } else { $cfg.appPath }
         callbackScheme  = if ($cfg.callbackScheme) { $cfg.callbackScheme } else { "antigravity" }
         clashConfigPath = $clashCfg
+        vmRelayEnabled  = if ($null -ne $cfg.vmRelayEnabled) { [bool]$cfg.vmRelayEnabled } else { $false }
+        vmRelayHost     = if ($cfg.vmRelayHost) { $cfg.vmRelayHost } else { "172.29.99.1" }
+        vmRelayPort     = if ($cfg.vmRelayPort) { [int]$cfg.vmRelayPort } else { 17926 }
+        vmSwitchName    = if ($cfg.vmSwitchName) { $cfg.vmSwitchName } else { "ProxyGuard Switch" }
+        vmName          = if ($cfg.vmName) { $cfg.vmName } else { "Hyper-V" }
     }
     Write-Utf8NoBom -Path $MonitorJson -Text (($updated | ConvertTo-Json -Depth 5) + "`n")
     if (-not $pinFlag) {
@@ -594,6 +611,11 @@ function Do-Install {
         appPath         = $realApp
         callbackScheme  = "antigravity"
         clashConfigPath = $clashCfg
+        vmRelayEnabled  = if ($existing -and $null -ne $existing.vmRelayEnabled) { [bool]$existing.vmRelayEnabled } else { $false }
+        vmRelayHost     = if ($existing -and $existing.vmRelayHost) { $existing.vmRelayHost } else { "172.29.99.1" }
+        vmRelayPort     = if ($existing -and $existing.vmRelayPort) { [int]$existing.vmRelayPort } else { 17926 }
+        vmSwitchName    = if ($existing -and $existing.vmSwitchName) { $existing.vmSwitchName } else { "ProxyGuard Switch" }
+        vmName          = if ($existing -and $existing.vmName) { $existing.vmName } else { "Hyper-V" }
     }
     Write-Utf8NoBom -Path $MonitorJson -Text (($settings | ConvertTo-Json -Depth 5) + "`n")
 

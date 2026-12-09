@@ -91,3 +91,17 @@ powershell -ExecutionPolicy Bypass -File .\windows\install.ps1 -Restore
 ```
 
 Windows 日志保存在 `%LOCALAPPDATA%\AntigravityTunnel\logs\`（同样不记录出口 IP 地址），也可在系统托盘右键菜单点击「打开日志目录」查看。
+
+### Hyper-V 虚拟机全机隔离保护（无 NAT 物理断流 + 透明转发）
+
+如需让 Hyper-V 虚拟机同样锁定专用节点、断网即全机断开且绝不回退宿主机全局网络：
+
+1. **宿主机一键配置**（会请求一次 UAC 管理员权限，创建无 NAT 内部虚拟交换机 `ProxyGuard Switch` (`172.29.99.1/24`)、添加定向防火墙规则、切换虚拟机网卡，并在代理监控面板自动增加 Hyper-V 卡片）：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\windows\setup-hyperv.ps1
+   ```
+2. **虚拟机内一次性启用全机透明转发**：
+   宿主机脚本会自动尝试通过 Hyper-V 来宾服务将安装包推送到虚拟机内 `C:\AppProxyGuardVM\`（若未自动推送，可将宿主机 `%LOCALAPPDATA%\AntigravityTunnel\vm-guest\` 复制进虚拟机），然后在虚拟机内双击 **`安装虚拟机代理.bat`** 即可配置无网关静态 IP（`172.29.99.10/24`）并注册开机自启透明 TUN 转发。
+3. **恢复 Hyper-V 原始网络**：
+   - 虚拟机内双击 `恢复虚拟机网络.bat`
+   - 宿主机运行：`powershell -ExecutionPolicy Bypass -File .\windows\setup-hyperv.ps1 -Restore`

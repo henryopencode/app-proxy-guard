@@ -128,6 +128,9 @@ namespace AppProxyGuard
         private IntPtr _jobHandle = IntPtr.Zero;
         private Process _mihomoProcess;
         private TcpListener _listener;
+        private readonly object _vmListenerLock = new object();
+        private TcpListener _vmListener;
+        private IPAddress _vmBindAddress;
         private volatile bool _stopping;
 
         public TunnelGuardService(string root, TunnelSettings settings)
@@ -163,6 +166,7 @@ namespace AppProxyGuard
             catch
             {
             }
+            StopVmListener();
         }
 
         public int Run()
@@ -185,10 +189,11 @@ namespace AppProxyGuard
 
             try
             {
-                _listener = new TcpListener(IPAddress.Loopback, _settings.EffectiveRelayPort);
-                _listener.Start();
+                _listener = StartListenerWithRetry(IPAddress.Loopback, _settings.EffectiveRelayPort, 30);
                 SafeLogger.Write("route-guard", "relay_listening=127.0.0.1:" + _settings.EffectiveRelayPort.ToString(CultureInfo.InvariantCulture));
-                Task.Run(new Func<Task>(AcceptLoopAsync));
+                Task.Run(delegate { AcceptLoopAsync(_listener, null); });
+
+                EnsureVmListener();
 
                 WatchLoopAsync().GetAwaiter().GetResult();
                 return _stopping ? 0 : 1;
@@ -207,6 +212,7 @@ namespace AppProxyGuard
                 }
                 CloseAllSessions();
                 try { if (_listener != null) _listener.Stop(); } catch { }
+                StopVmListener();
                 StopMihomo();
                 JobObjectHelper.Close(_jobHandle);
                 _jobHandle = IntPtr.Zero;
@@ -221,6 +227,7 @@ namespace AppProxyGuard
             while (!_stopping)
             {
                 double nextProbe = clock.Elapsed.TotalSeconds + ProbeIntervalSeconds;
+                EnsureVmListener();
                 NetworkRouteInfo uplink = WindowsNetwork.DetectPhysicalUplink(_settings.@interface);
 
                 if (uplink == null)
@@ -338,8 +345,8 @@ namespace AppProxyGuard
                 yaml.AppendLine("    - 223.5.5.5");
                 yaml.AppendLine("    - 119.29.29.29");
                 yaml.AppendLine("listeners:");
-                yaml.AppendLine("  - name: dedicated-http");
-                yaml.AppendLine("    type: http");
+                yaml.AppendLine("  - name: dedicated-mixed");
+                yaml.AppendLine("    type: mixed");
                 yaml.AppendLine("    port: " + _settings.EffectivePort.ToString(CultureInfo.InvariantCulture));
                 yaml.AppendLine("    listen: " + _settings.EffectiveGateway);
                 yaml.AppendLine("    proxy: " + YamlQuote(_settings.node));
@@ -745,25 +752,123 @@ namespace AppProxyGuard
             }
         }
 
-        private async Task AcceptLoopAsync()
+        private TcpListener StartListenerWithRetry(IPAddress address, int port, int maxAttempts)
         {
-            while (!_stopping)
+            Exception lastError = null;
+            for (int attempt = 1; attempt <= maxAttempts && !_stopping; attempt++)
+            {
+                TcpListener listener = new TcpListener(address, port);
+                try
+                {
+                    try { listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); } catch { }
+                    listener.Start();
+                    return listener;
+                }
+                catch (SocketException ex)
+                {
+                    lastError = ex;
+                    try { listener.Stop(); } catch { }
+                    if (attempt == 1)
+                    {
+                        SafeLogger.Write("route-guard", "relay_bind_retry port=" + port.ToString(CultureInfo.InvariantCulture));
+                    }
+                    Thread.Sleep(200);
+                }
+            }
+            throw lastError ?? new InvalidOperationException("Failed to bind relay port " + port.ToString(CultureInfo.InvariantCulture));
+        }
+
+        private void EnsureVmListener()
+        {
+            if (!_settings.VmRelayEnabled || _stopping) return;
+            string host = _settings.EffectiveVmRelayHost;
+            int port = _settings.EffectiveVmRelayPort;
+            IPAddress bindIp;
+            if (!IPAddress.TryParse(host, out bindIp)) return;
+
+            bool ipAvailable = WindowsNetwork.HasLocalIpv4Address(host);
+            lock (_vmListenerLock)
+            {
+                if (!ipAvailable)
+                {
+                    if (_vmListener != null)
+                    {
+                        try { _vmListener.Stop(); } catch { }
+                        _vmListener = null;
+                        _vmBindAddress = null;
+                        SafeLogger.Write("route-guard", "vm_relay_stopped reason=adapter_down");
+                    }
+                    return;
+                }
+                if (_vmListener != null) return;
+
+                try
+                {
+                    TcpListener vmListener = new TcpListener(bindIp, port);
+                    try { vmListener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true); } catch { }
+                    vmListener.Start();
+                    _vmListener = vmListener;
+                    _vmBindAddress = bindIp;
+                    SafeLogger.Write("route-guard", "vm_relay_listening=port_" + port.ToString(CultureInfo.InvariantCulture));
+                    Task.Run(delegate { AcceptLoopAsync(vmListener, bindIp); });
+                }
+                catch (Exception ex)
+                {
+                    SafeLogger.Write("route-guard", "vm_relay_bind_failed=" + ex.GetType().Name);
+                }
+            }
+        }
+
+        private void StopVmListener()
+        {
+            lock (_vmListenerLock)
+            {
+                if (_vmListener != null)
+                {
+                    try { _vmListener.Stop(); } catch { }
+                    _vmListener = null;
+                    _vmBindAddress = null;
+                }
+            }
+        }
+
+        private async Task AcceptLoopAsync(TcpListener listener, IPAddress allowedSubnetAnchor)
+        {
+            while (!_stopping && listener != null)
             {
                 TcpClient client = null;
                 bool failed = false;
                 try
                 {
-                    client = await _listener.AcceptTcpClientAsync();
+                    client = await listener.AcceptTcpClientAsync();
                 }
                 catch
                 {
                     if (_stopping) break;
+                    if (allowedSubnetAnchor != null)
+                    {
+                        lock (_vmListenerLock)
+                        {
+                            if (_vmListener != listener) break;
+                        }
+                    }
                     failed = true;
                 }
                 if (failed)
                 {
-                    await Task.Delay(100);
+                    await Task.Delay(150);
                     continue;
+                }
+                if (allowedSubnetAnchor != null)
+                {
+                    IPEndPoint remote = client.Client != null ? client.Client.RemoteEndPoint as IPEndPoint : null;
+                    if (remote == null
+                        || (!IPAddress.IsLoopback(remote.Address)
+                            && !WindowsNetwork.IsSameSlash24(remote.Address, allowedSubnetAnchor)))
+                    {
+                        try { client.Close(); } catch { }
+                        continue;
+                    }
                 }
                 Task unused = HandleClientAsync(client);
             }
@@ -865,11 +970,13 @@ namespace AppProxyGuard
 
             try
             {
-                // Only auto-open monitor if protected app is actually running
-                string appPath = _settings.appPath;
-                if (string.IsNullOrWhiteSpace(appPath)) return;
+                // Auto-open monitor if either protected app or Hyper-V VM is running
                 List<ProcessRecord> procs = ProcessInspector.ListProcesses();
-                if (ProcessInspector.FindRootAppProcesses(procs, appPath).Count == 0) return;
+                bool appRunning = !string.IsNullOrWhiteSpace(_settings.appPath)
+                    && ProcessInspector.FindRootAppProcesses(procs, _settings.appPath).Count > 0;
+                bool vmRunning = _settings.VmRelayEnabled
+                    && procs.Any(p => string.Equals(p.Name, "vmwp.exe", StringComparison.OrdinalIgnoreCase));
+                if (!appRunning && !vmRunning) return;
 
                 // Check if monitor is already running
                 Mutex existing;
@@ -918,6 +1025,7 @@ namespace AppProxyGuard
         [STAThread]
         private static int Main(string[] args)
         {
+            CurlHelper.SanitizeProcessEnvironment();
             if (args != null && args.Any(a => string.Equals(a, "--stop", StringComparison.OrdinalIgnoreCase)))
             {
                 EventWaitHandle ev;

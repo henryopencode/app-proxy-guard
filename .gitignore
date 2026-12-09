@@ -7,3 +7,4 @@ __pycache__/
 # Exported app bundles / binaries (keep preview screenshots)
 outputs/*.app/
 outputs/windows/
+.workbuddy/
